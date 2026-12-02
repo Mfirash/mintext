@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <curses.h>
 #include <fstream>
-#include <sstream>
 #include <map>
 #include <regex>
 #include "mintextlib.h"
@@ -24,7 +23,17 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
         return FALSE;
     }
 }
-
+void disable_quick_edit()
+{
+    HANDLE hInput = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(hInput, &mode))
+    {
+        mode &= ~ENABLE_QUICK_EDIT_MODE;
+        mode |= ENABLE_EXTENDED_FLAGS;
+        SetConsoleMode(hInput, mode);
+    }
+}
 #endif
 
 // Global variables
@@ -34,9 +43,9 @@ int cursor_x = 0;
 std::string clipboard = "";
 bool running = true;
 std::string filename = "untitled.txt";
-std::vector<std::vector<std::string>> undo_history;
-std::vector<std::vector<std::string>> redo_history;
-const size_t MAX_HISTORY = 50;
+std::vector<TextAction> undo_stack;
+std::vector<TextAction> redo_stack;
+const size_t MAX_HISTORY = 1000;
 int last_max_y = 0;
 int last_max_x = 0;
 int max_y, max_x;
@@ -49,7 +58,10 @@ SR *active_rule = nullptr;
 std::vector<SR> special_rules;
 std::string promptt = "> ";
 int tabsize = 4;
+bool identmode = true;
+int dynamic_pair_count = 10;
 
+// Main
 void clear_screen()
 {
     getmaxyx(stdscr, max_y, max_x);
@@ -60,21 +72,26 @@ void clear_screen()
 void set_raw_mode()
 {
     initscr();
-    keypad(stdscr, TRUE);
-    mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION | BUTTON1_PRESSED | BUTTON1_RELEASED, NULL);
     start_color();
-    init_pair(1, COLOR_RED, COLOR_BLACK);
-    init_pair(2, COLOR_GREEN, COLOR_BLACK);
-    init_pair(3, COLOR_CYAN, COLOR_BLACK);
-    init_pair(4, COLOR_BLUE, COLOR_BLACK);
-    init_pair(5, COLOR_YELLOW, COLOR_BLACK);
-#ifdef _WIN32
-    SetConsoleCtrlHandler(CtrlHandler, TRUE);
-#endif
     raw();
     noecho();
     keypad(stdscr, TRUE);
+    notimeout(stdscr, FALSE);
+    mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION, NULL);
     mouseinterval(0);
+    init_pair(1, COLOR_RED, COLOR_BLACK);
+    init_pair(2, COLOR_GREEN, COLOR_BLACK);
+    init_pair(3, COLOR_YELLOW, COLOR_BLACK);
+    init_pair(4, COLOR_CYAN, COLOR_BLACK);
+    init_pair(5, COLOR_MAGENTA, COLOR_BLACK);
+    init_pair(6, COLOR_BLUE, COLOR_BLACK);
+    init_pair(7, COLOR_WHITE, COLOR_BLACK);
+
+#ifdef _WIN32
+    SetConsoleCtrlHandler(CtrlHandler, TRUE);
+    disable_quick_edit();
+#endif
+
     curs_set(1);
     getmaxyx(stdscr, last_max_y, last_max_x);
 }
@@ -131,11 +148,7 @@ void load_syntax(const std::string &file_ext)
 {
     syntax_map.clear();
     special_rules.clear();
-#ifdef _WIN32
-    std::string syntax_path = "syntax\\" + file_ext + ".syntax";
-#else
     std::string syntax_path = "syntax/" + file_ext + ".syntax";
-#endif
     std::ifstream file(syntax_path);
     if (!file.is_open())
         return;
@@ -157,11 +170,18 @@ void load_syntax(const std::string &file_ext)
                 attr = COLOR_PAIR(1) | A_BOLD;
             else if (attr_name.find("COLOR_GREEN") != std::string::npos)
                 attr = COLOR_PAIR(2);
-            else if (attr_name.find("COLOR_BLUE") != std::string::npos)
+            else if (attr_name.find("COLOR_YELLOW") != std::string::npos)
+                attr = COLOR_PAIR(3) | A_BOLD;
+            else if (attr_name.find("COLOR_CYAN") != std::string::npos)
                 attr = COLOR_PAIR(4) | A_BOLD;
-            else if (attr_name.find("COLOR_ORANGE") != std::string::npos)
+            else if (attr_name.find("COLOR_MAGENTA") != std::string::npos)
                 attr = COLOR_PAIR(5) | A_BOLD;
-
+            else if (attr_name.find("COLOR_BLUE") != std::string::npos)
+                attr = COLOR_PAIR(6) | A_BOLD;
+            else if (attr_name.find("COLOR_WHITE") != std::string::npos)
+                attr = COLOR_PAIR(7);
+            else if (attr_name.find("COLOR_ORANGE") != std::string::npos)
+                attr = COLOR_PAIR(3);
             std::string content = line.substr(open_brace + 1, close_brace - open_brace - 1);
 
             if (is_ml)
@@ -209,7 +229,7 @@ void load_syntax(const std::string &file_ext)
     special_rules.push_back({"--", "\n", COLOR_PAIR(2), false});
 }
 
-void rfind(std::string word)
+void rfind(const std::string &word)
 {
     if (word.empty())
         return;
@@ -239,12 +259,12 @@ void rfind(std::string word)
     }
 }
 
-void rreplace(std::string current_word, std::string new_word)
+void rreplace(const std::string &current_word, const std::string &new_word)
 {
     if (current_word.empty())
         return;
     bool changed = false;
-    record_state();
+    record_action(ActionType::INSERT_TEXT, cursor_y, cursor_x, "");
     for (int y = 0; y < (int)lines.size(); ++y)
     {
         size_t pos = 0;
@@ -335,7 +355,15 @@ void cmdbar()
     else if (cmd == "name")
     {
         if (cmd_argv.size() > 1)
-            changefilename(cmd_argv[1]);
+        {
+            std::string new_name = cmd_argv[1];
+            changefilename(new_name);
+            size_t dot_pos = new_name.find_last_of('.');
+            if (dot_pos != std::string::npos)
+            {
+                load_syntax(new_name.substr(dot_pos + 1));
+            }
+        }
     }
     else if (cmd == "overwrite" || cmd == "ow" || cmd == "w")
     {
@@ -391,6 +419,17 @@ void cmdbar()
     {
         tabsize = std::stoi(cmd_argv[1]);
     }
+    else if (cmd == "setident" || cmd == "si")
+    {
+        if (!identmode)
+        {
+            identmode = true;
+        }
+        else
+        {
+            identmode = false;
+        }
+    }
     render_editor();
 }
 
@@ -415,6 +454,8 @@ std::string get_key()
         return "DEL";
     else if (key == KEY_NPAGE)
         return "PGDN";
+    else if (key == 5)
+        return "CTRL_E";
     else if (key == KEY_END)
         return "END";
     else if (key == KEY_RESIZE)
@@ -454,12 +495,19 @@ std::string get_key()
 
 std::string getleadingwhitespace(const std::string &line)
 {
-    size_t first_non_space = line.find_first_not_of(" \t");
-    if (first_non_space == std::string::npos)
+    if (identmode)
+    {
+        size_t first_non_space = line.find_first_not_of(" \t");
+        if (first_non_space == std::string::npos)
+        {
+            return "";
+        }
+        return line.substr(0, first_non_space);
+    }
+    else
     {
         return "";
     }
-    return line.substr(0, first_non_space);
 }
 
 void render_editor()
@@ -700,50 +748,85 @@ void render_editor()
     refresh();
 }
 
-void record_state()
+void record_action(ActionType type, int y, int x, const std::string &content)
 {
-    redo_history.clear();
-    undo_history.push_back(lines);
-    if (undo_history.size() > MAX_HISTORY)
+    redo_stack.clear();
+    undo_stack.push_back({type, y, x, content, cursor_x, cursor_y});
+    if (undo_stack.size() > MAX_HISTORY)
     {
-        undo_history.erase(undo_history.begin());
+        undo_stack.erase(undo_stack.begin());
     }
-};
+}
+
+void apply_action(const TextAction &action, bool undoing)
+{
+    ActionType type = action.type;
+
+    // Reverse the action type if undoing
+    if (undoing)
+    {
+        if (type == ActionType::INSERT_TEXT)
+            type = ActionType::DELETE_TEXT;
+        else if (type == ActionType::DELETE_TEXT)
+            type = ActionType::INSERT_TEXT;
+        else if (type == ActionType::SPLIT_LINE)
+            type = ActionType::MERGE_LINE;
+        else if (type == ActionType::MERGE_LINE)
+            type = ActionType::SPLIT_LINE;
+    }
+
+    switch (type)
+    {
+    case ActionType::INSERT_TEXT:
+        lines[action.y].insert(action.x, action.content);
+        cursor_y = action.y;
+        cursor_x = action.x + action.content.length();
+        break;
+    case ActionType::DELETE_TEXT:
+        lines[action.y].erase(action.x, action.content.length());
+        cursor_y = action.y;
+        cursor_x = action.x;
+        break;
+    case ActionType::SPLIT_LINE:
+    {
+        std::string remaining = lines[action.y].substr(action.x);
+        lines[action.y].erase(action.x);
+        lines.insert(lines.begin() + action.y + 1, remaining);
+        cursor_y = action.y + 1;
+        cursor_x = 0;
+        break;
+    }
+    case ActionType::MERGE_LINE:
+    {
+        std::string next_line = lines[action.y + 1];
+        int old_len = lines[action.y].length();
+        lines[action.y] += next_line;
+        lines.erase(lines.begin() + action.y + 1);
+        cursor_y = action.y;
+        cursor_x = old_len;
+        break;
+    }
+    }
+}
 
 void undo()
 {
-    if (!undo_history.empty())
-    {
-        redo_history.push_back(lines);
-        if (redo_history.size() > MAX_HISTORY)
-        {
-            redo_history.erase(redo_history.begin());
-        }
-        lines = undo_history.back();
-        undo_history.pop_back();
-        cursor_y = std::min(cursor_y, (int)lines.size() - 1);
-        if (cursor_y < 0)
-            cursor_y = 0;
-        cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
-    }
+    if (undo_stack.empty())
+        return;
+    TextAction action = undo_stack.back();
+    undo_stack.pop_back();
+    apply_action(action, true);
+    redo_stack.push_back(action);
 }
 
 void redo()
 {
-    if (!redo_history.empty())
-    {
-        undo_history.push_back(lines);
-        if (undo_history.size() > MAX_HISTORY)
-        {
-            undo_history.erase(undo_history.begin());
-        }
-        lines = redo_history.back();
-        redo_history.pop_back();
-        cursor_y = std::min(cursor_y, (int)lines.size() - 1);
-        if (cursor_y < 0)
-            cursor_y = 0;
-        cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
-    }
+    if (redo_stack.empty())
+        return;
+    TextAction action = redo_stack.back();
+    redo_stack.pop_back();
+    apply_action(action, false);
+    undo_stack.push_back(action);
 }
 
 void save_file()
@@ -923,109 +1006,77 @@ void delete_selection()
 
 void handle_key(const std::string &key)
 {
-    if (key != "UP" && key != "DOWN" && key != "LEFT" && key != "RIGHT" &&
-        key != "CTRL_Z" && key != "CTRL_Y" && key != "END" &&
-        key != "CTRL_Q" && key != "CTRL_O")
-    {
-        if (is_selecting && (key.length() == 1 || key == "BACKSPACE" || key == "ENTER"))
-        {
-            delete_selection();
-            is_selecting = false;
-        }
-        record_state();
-    }
-    if (!is_selecting)
-    {
-        sel_anchor_y = cursor_y;
-        sel_anchor_x = cursor_x;
-    }
-
-    if (lines.empty())
-    {
-        lines.emplace_back("");
-        cursor_y = 0;
-        cursor_x = 0;
-        return;
-    }
-
-    cursor_y = std::max(0, std::min(cursor_y, (int)lines.size() - 1));
-    std::string &current_line_content = lines[cursor_y];
-    cursor_x = std::max(0, std::min(cursor_x, (int)current_line_content.length()));
-
-    if (key == "UP")
+    if (key == "CTRL_Q")
+        running = false;
+    else if (key == "CTRL_Z")
+        undo();
+    else if (key == "CTRL_Y")
+        redo();
+    else if (key == "UP")
     {
         if (cursor_y > 0)
-        {
             cursor_y--;
-            cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
-        }
+        cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
     }
     else if (key == "DOWN")
     {
-        if (cursor_y < (int)lines.size() - 1)
-        {
+        if (cursor_y < lines.size() - 1)
             cursor_y++;
-            cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
-        }
+        cursor_x = std::min(cursor_x, (int)lines[cursor_y].length());
     }
     else if (key == "LEFT")
     {
         if (cursor_x > 0)
-        {
             cursor_x--;
-        }
-        else if (cursor_y > 0)
-        {
-            cursor_y--;
-            cursor_x = lines[cursor_y].length();
-        }
     }
     else if (key == "RIGHT")
     {
-        if (cursor_x < (int)current_line_content.length())
-        {
+        if (cursor_x < lines[cursor_y].length())
             cursor_x++;
-        }
-        else if (cursor_y < (int)lines.size() - 1)
-        {
-            cursor_y++;
-            cursor_x = 0;
-        }
     }
     else if (key == "ENTER")
     {
-        std::string indent = getleadingwhitespace(current_line_content);
-        std::string text_after_cursor = current_line_content.substr(cursor_x);
-        current_line_content.erase(cursor_x);
-        lines.insert(lines.begin() + cursor_y + 1, indent + text_after_cursor);
+        record_action(ActionType::SPLIT_LINE, cursor_y, cursor_x, "");
+        std::string remaining = lines[cursor_y].substr(cursor_x);
+        lines[cursor_y].erase(cursor_x);
+        lines.insert(lines.begin() + cursor_y + 1, remaining);
         cursor_y++;
-        cursor_x = indent.length();
+        cursor_x = 0;
     }
     else if (key == "BACKSPACE")
     {
-        if (cursor_x > 0)
+        if (is_selecting)
         {
-            current_line_content.erase(cursor_x - 1, 1);
+            delete_selection();
+            is_selecting = false;
+        }
+        else if (cursor_x > 0)
+        {
+            record_action(ActionType::DELETE_TEXT, cursor_y, cursor_x - 1, lines[cursor_y].substr(cursor_x - 1, 1));
+            lines[cursor_y].erase(cursor_x - 1, 1);
             cursor_x--;
         }
         else if (cursor_y > 0)
         {
-            int prev_line_len = lines[cursor_y - 1].length();
-            lines[cursor_y - 1] += current_line_content;
+            record_action(ActionType::MERGE_LINE, cursor_y - 1, (int)lines[cursor_y - 1].length(), "");
+            int old_len = lines[cursor_y - 1].length();
+            lines[cursor_y - 1] += lines[cursor_y];
             lines.erase(lines.begin() + cursor_y);
             cursor_y--;
-            cursor_x = prev_line_len;
+            cursor_x = old_len;
         }
     }
     else if (key == "DEL")
     {
-        if (cursor_x < (int)current_line_content.length())
+        if (cursor_x < (int)lines[cursor_y].length()) 
         {
-            current_line_content.erase(cursor_x, 1);
+            lines[cursor_y].erase(cursor_x, 1);
         }
         else if (cursor_y < (int)lines.size() - 1)
         {
-            current_line_content += lines[cursor_y + 1];
+            record_action(ActionType::MERGE_LINE, cursor_y, cursor_x, "");
+            std::string next_line = lines[cursor_y + 1];
+            lines[cursor_y] += next_line;
             lines.erase(lines.begin() + cursor_y + 1);
         }
     }
@@ -1053,22 +1104,74 @@ void handle_key(const std::string &key)
         }
         else
         {
-            clipboard = current_line_content;
+            clipboard = lines[cursor_y];
         }
     }
     else if (key == "CTRL_V")
     {
-        current_line_content.insert(cursor_x, clipboard);
-        cursor_x += clipboard.length();
+        if (clipboard.empty())
+            return;
+
+        size_t newline_pos = clipboard.find('\n');
+        if (newline_pos == std::string::npos)
+        {
+            // Single-line paste
+            record_action(ActionType::INSERT_TEXT, cursor_y, cursor_x, clipboard);
+            lines[cursor_y].insert(cursor_x, clipboard);
+            cursor_x += clipboard.length();
+        }
+        else
+        {
+            // Multi-line paste
+            std::string original_suffix = lines[cursor_y].substr(cursor_x);
+            lines[cursor_y].erase(cursor_x);
+
+            std::vector<std::string> pasted_lines;
+            size_t start = 0;
+            size_t end = clipboard.find('\n');
+            while (end != std::string::npos)
+            {
+                pasted_lines.push_back(clipboard.substr(start, end - start));
+                start = end + 1;
+                end = clipboard.find('\n', start);
+            }
+            pasted_lines.push_back(clipboard.substr(start));
+
+            if (pasted_lines.empty())
+                return;
+
+            // First segment appends to current line
+            lines[cursor_y] += pasted_lines[0];
+
+            if (pasted_lines.size() == 1)
+            {
+                lines[cursor_y] += original_suffix;
+                cursor_x += pasted_lines[0].length();
+            }
+            else
+            {
+                // Insert intermediate and final lines
+                int target_y = cursor_y + pasted_lines.size() - 1;
+                for (size_t i = 1; i < pasted_lines.size() - 1; ++i)
+                {
+                    lines.insert(lines.begin() + cursor_y + i, pasted_lines[i]);
+                }
+                std::string last_line = pasted_lines.back() + original_suffix;
+                lines.insert(lines.begin() + target_y, last_line);
+                
+                cursor_y = target_y;
+                cursor_x = pasted_lines.back().length();
+            }
+        }
     }
-    else if (key == "END")
+    else if (key == "CTRL_E")
     {
         save_file();
         running = false;
     }
     else if (key == "TAB")
     {
-        current_line_content.insert(cursor_x, std::string(tabsize, ' '));
+        lines[cursor_y].insert(cursor_x, std::string(tabsize, ' '));
         cursor_x += tabsize;
     }
     else if (key == "CTRL_Q")
@@ -1098,6 +1201,11 @@ void handle_key(const std::string &key)
         {
             sel_anchor_y = cursor_y;
             sel_anchor_x = cursor_x;
+        }
+        else
+        {
+            sel_anchor_y = -1;
+            sel_anchor_x = -1;
         }
     }
     else if (key == "CTRL_X")
@@ -1147,7 +1255,8 @@ void handle_key(const std::string &key)
     }
     else if (key.length() == 1)
     {
-        current_line_content.insert(cursor_x, key);
+        record_action(ActionType::INSERT_TEXT, cursor_y, cursor_x, key);
+        lines[cursor_y].insert(cursor_x, key);
         cursor_x++;
     }
 

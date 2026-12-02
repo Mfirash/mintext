@@ -24,7 +24,7 @@ int main(int argc, char *argv[])
             print("Ctrl+C: Copy");
             print("Ctrl+V: Paste");
             print("PgDn and Enter: New Line");
-            print("End: Save");
+            print("Ctrl+E: Save");
             print("Backspace and Delete: Delete a key");
             print("Arrow Keys: Move cursor");
             print("Ctrl+Z: Undo");
@@ -50,6 +50,7 @@ int main(int argc, char *argv[])
             print("find/f <word>: Find word");
             print("replace/rep/r <word> <new word>: Replace word");
             print("tabsize/tab/t <int tabsize>: Change tab size");
+            print("sedident/si: Toggle identation");
             print("also theres mouse support");
             return 0;
         }
@@ -72,7 +73,7 @@ int main(int argc, char *argv[])
         };
     }
     set_raw_mode();
-    clear_screen();
+    clear_screen();    
     try
     {
         render_editor();
